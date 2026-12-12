@@ -1,0 +1,49 @@
+
+name: Hermes 4 Lab Hardware Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hardware-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: System Diagnostics
+        run: |
+          echo "================================"
+          echo "       HERMES 4 LAB"
+          echo "================================"
+
+          echo ""
+          echo "CPU INFORMATION"
+          lscpu
+
+          echo ""
+          echo "MEMORY INFORMATION"
+          free -h
+
+          echo ""
+          echo "STORAGE INFORMATION"
+          df -h /
+
+          echo ""
+          echo "PYTHON VERSION"
+          python3 --version
+
+          echo ""
+          echo "CPU CORES"
+          nproc
+
+          echo ""
+          echo "MEMORY DETAILS"
+          cat /proc/meminfo | head -15
+
+          echo ""
+          echo "================================"
+          echo "HARDWARE TEST COMPLETED"
+          echo "================================"
