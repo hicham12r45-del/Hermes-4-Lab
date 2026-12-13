@@ -43,7 +43,7 @@ jobs:
       - name: Download Hermes 4 model
         run: |
           mkdir -p models
-          MODEL_URL="https://huggingface.co/bartowski/NousResearch_Hermes-4-14B-GGUF/resolve/main/Hermes-4-14B-Q4_K_S.gguf"
+          MODEL_URL="https://huggingface.co/bartowski/NousResearch_Hermes-4-14B-GGUF/resolve/main/NousResearch_Hermes-4-14B-Q4_K_S.gguf"
           curl -L --fail --retry 5 --retry-delay 5 \
             "$MODEL_URL" \
             -o models/hermes-4-14b.gguf
