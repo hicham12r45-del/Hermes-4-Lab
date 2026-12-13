@@ -1,0 +1,199 @@
+name: Hermes 4 - 60 Minute Web Session
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_key:
+        description: Temporary session authentication key
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hermes-live-session
+  cancel-in-progress: true
+
+jobs:
+  hermes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            git \
+            curl \
+            libcurl4-openssl-dev \
+            libssl-dev \
+            pkg-config
+
+      - name: Build llama.cpp
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git
+          cmake -S llama.cpp -B llama.cpp/build \
+            -DGGML_NATIVE=ON \
+            -DGGML_OPENMP=ON
+          cmake --build llama.cpp/build \
+            --config Release \
+            -j4 \
+            --target llama-server
+
+      - name: Download Hermes 4
+        run: |
+          mkdir -p models
+          curl -L --fail --retry 3 \
+            "https://huggingface.co/bartowski/NousResearch_Hermes-4-14B-GGUF/resolve/main/NousResearch_Hermes-4-14B-Q4_K_S.gguf" \
+            -o models/hermes.gguf
+
+          ls -lh models/hermes.gguf
+
+      - name: Install Cloudflare Tunnel
+        run: |
+          curl -L --fail --retry 3 \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
+            -o cloudflared
+          chmod +x cloudflared
+
+      - name: Start Hermes session
+        env:
+          SESSION_KEY: ${{ inputs.session_key }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -e
+
+          export LLAMA_API_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+
+          ./llama.cpp/build/bin/llama-server \
+            -m models/hermes.gguf \
+            --host 127.0.0.1 \
+            --port 8080 \
+            -c 2048 \
+            -t 4 \
+            --api-key "$LLAMA_API_KEY" \
+            > llama.log 2>&1 &
+
+          LLAMA_PID=$!
+
+          echo "Waiting for Hermes model..."
+
+          READY=0
+          for i in $(seq 1 180); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "Hermes failed to start."
+            tail -100 llama.log
+            exit 1
+          fi
+
+          echo "Hermes is ready."
+
+          python3 webapp.py > webapp.log 2>&1 &
+          WEB_PID=$!
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+
+          if ! curl -fsS http://127.0.0.1:8000/health >/dev/null; then
+            echo "Web application failed."
+            cat webapp.log
+            exit 1
+          fi
+
+          echo "Starting Cloudflare tunnel..."
+
+          ./cloudflared tunnel \
+            --url http://127.0.0.1:8000 \
+            --no-autoupdate \
+            --loglevel info \
+            > tunnel.log 2>&1 &
+
+          TUNNEL_PID=$!
+
+          URL=""
+
+          for i in $(seq 1 90); do
+            URL=$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' tunnel.log | head -1 || true)
+
+            if [ -n "$URL" ]; then
+              break
+            fi
+
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [ -z "$URL" ]; then
+            echo "Could not obtain Cloudflare URL."
+            cat tunnel.log
+            exit 1
+          fi
+
+          echo "Tunnel created successfully."
+
+          export SESSION_URL="$URL"
+
+          python3 - <<'PY'
+          import json, os
+
+          data = {
+              "url": os.environ["SESSION_URL"],
+              "key": os.environ["SESSION_KEY"],
+              "created": "Hermes-4-Lab-v0.3"
+          }
+
+          with open("session.json", "w") as f:
+              json.dump(data, f)
+          PY
+
+          git config user.name "Hermes Lab"
+          git config user.email "hermes-lab@users.noreply.github.com"
+
+          git add session.json
+          git commit -m "Start temporary Hermes session" || true
+          git push origin HEAD:main
+
+          echo "================================"
+          echo "HERMES SESSION IS LIVE"
+          echo "================================"
+
+          # Session duration: 60 minutes
+          sleep 3600
+
+          echo "Session time expired."
+
+          kill "$TUNNEL_PID" 2>/dev/null || true
+          kill "$WEB_PID" 2>/dev/null || true
+          kill "$LLAMA_PID" 2>/dev/null || true
+
+          # Remove the temporary session information
+          rm -f session.json
+          git add -u
+          git commit -m "End temporary Hermes session" || true
+          git push origin HEAD:main || true
+
+          echo "Hermes session ended."
