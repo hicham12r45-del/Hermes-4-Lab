@@ -1,0 +1,133 @@
+name: Hermes 4 CPU Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-hermes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show hardware
+        run: |
+          echo "===== HARDWARE ====="
+          uname -a
+          lscpu
+          echo "===== MEMORY ====="
+          free -h
+          grep MemAvailable /proc/meminfo
+          echo "===== STORAGE ====="
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake git curl wget libcurl4-openssl-dev
+
+      - name: Build llama.cpp
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git
+          cmake -S llama.cpp -B llama.cpp/build \
+            -DGGML_NATIVE=ON \
+            -DGGML_OPENMP=ON
+          cmake --build llama.cpp/build --config Release -j4 --target llama-server
+          ls -lh llama.cpp/build/bin/llama-server
+
+      - name: Download Hermes 4 model
+        run: |
+          mkdir -p models
+          MODEL_URL="https://huggingface.co/bartowski/NousResearch_Hermes-4-14B-GGUF/resolve/main/Hermes-4-14B-Q4_K_S.gguf"
+          curl -L --fail --retry 5 --retry-delay 5 \
+            "$MODEL_URL" \
+            -o models/hermes-4-14b.gguf
+          echo "===== MODEL FILE ====="
+          ls -lh models/hermes-4-14b.gguf
+          test "$(stat -c%s models/hermes-4-14b.gguf)" -gt 7000000000
+
+      - name: Start Hermes server
+        run: |
+          ./llama.cpp/build/bin/llama-server \
+            --model models/hermes-4-14b.gguf \
+            --host 127.0.0.1 \
+            --port 8080 \
+            --ctx-size 2048 \
+            --threads 4 \
+            --threads-batch 4 \
+            --n-gpu-layers 0 \
+            > /tmp/hermes-server.log 2>&1 &
+          echo $! > /tmp/hermes.pid
+
+      - name: Wait for model and test response
+        run: |
+          echo "Waiting for Hermes 4 to load..."
+          READY=0
+          for i in $(seq 1 180); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null; then
+              READY=1
+              break
+            fi
+            if ! kill -0 "$(cat /tmp/hermes.pid)" 2>/dev/null; then
+              echo "ERROR: Hermes server stopped."
+              cat /tmp/hermes-server.log
+              exit 1
+            fi
+            sleep 10
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: Model did not become ready."
+            cat /tmp/hermes-server.log
+            exit 1
+          fi
+
+          echo "===== MODEL READY ====="
+          free -h
+
+          echo "===== TEST INFERENCE ====="
+          START=$(date +%s)
+
+          curl --fail --silent --show-error \
+            http://127.0.0.1:8080/v1/chat/completions \
+            -H "Content-Type: application/json" \
+            -d '{
+              "model": "hermes-4-14b",
+              "messages": [
+                {
+                  "role": "system",
+                  "content": "You are Hermes 4. Answer clearly and concisely."
+                },
+                {
+                  "role": "user",
+                  "content": "Hello! Introduce yourself and explain briefly how you work."
+                }
+              ],
+              "temperature": 0.7,
+              "max_tokens": 120
+            }' | tee /tmp/hermes-response.json
+
+          END=$(date +%s)
+          echo
+          echo "INFERENCE_SECONDS=$((END-START))"
+
+          echo "===== MEMORY AFTER INFERENCE ====="
+          free -h
+          grep -E 'MemTotal|MemAvailable' /proc/meminfo
+
+          echo "===== SERVER LOG ====="
+          tail -n 60 /tmp/hermes-server.log
+
+      - name: Save test result
+        if: always()
+        run: |
+          echo "Hermes 4 CPU test finished."
+          if [ -f /tmp/hermes-response.json ]; then
+            echo "A response file was generated."
+          fi
+          free -h
